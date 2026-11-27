@@ -3,7 +3,7 @@ import os
 import shutil
 import tempfile
 from importlib import import_module
-from datetime import timedelta, time
+from datetime import date, timedelta, time
 from decimal import Decimal
 from io import BytesIO, StringIO
 
@@ -6185,3 +6185,236 @@ class DocenteHorariosPanelTests(TestCase):
 
         self.assertEqual(monday_response.status_code, 200)
         self.assertEqual(monday_response.context["total_clases"], 1)
+
+    def test_coordinacion_copy_temario_requires_permission(self):
+        coordinator = self.create_coordinator()
+        coordinator.user_permissions.add(
+            Permission.objects.get(content_type__app_label="academico", codename="view_tema")
+        )
+        destino = Materia.objects.create(nombre="Matematica II", nombre_corto="MAT2")
+        self.client.force_login(coordinator)
+
+        list_response = self.client.get(
+            reverse("academico:coordinacion_planificacion_list"),
+            HTTP_HOST="localhost",
+        )
+        post_response = self.client.post(
+            reverse("academico:coordinacion_planificacion_copiar"),
+            {"materia_origen": self.materia.pk, "materia_destino": destino.pk, "modo": "agregar"},
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertNotContains(list_response, "Copiar temario")
+        self.assertEqual(post_response.status_code, 403)
+        self.assertFalse(MateriaTema.objects.filter(materia=destino).exists())
+
+    def test_coordinacion_copy_temario_clones_topics_and_syncs_groups(self):
+        coordinator = self.create_coordinator()
+        coordinator.user_permissions.add(
+            Permission.objects.get(content_type__app_label="academico", codename="view_tema"),
+            Permission.objects.get(content_type__app_label="academico", codename="copy_materiatema"),
+        )
+        origen = Materia.objects.create(nombre="Matematica Base", nombre_corto="MATB")
+        tema_uno = MateriaTema.objects.create(materia=origen, nombre="Conjuntos", detalle="Base", orden=1)
+        MateriaSubtema.objects.create(tema=tema_uno, nombre="Operaciones", descripcion="Union", orden=1)
+        tema_dos = MateriaTema.objects.create(materia=origen, nombre="Funciones", orden=2)
+        MateriaSubtema.objects.create(tema=tema_dos, nombre="Lineales", orden=1)
+
+        destino = Materia.objects.create(nombre="Matematica Nueva", nombre_corto="MATN")
+        tema_existente = MateriaTema.objects.create(materia=destino, nombre="Introduccion", orden=1)
+        MateriaSubtema.objects.create(tema=tema_existente, nombre="Bienvenida", orden=1)
+        destino_grupo = Curso.objects.create(nombre="Grupo Nuevo", activo=True)
+        aula_destino = Aula.objects.create(nombre="Aula 202")
+        AulaCurso.objects.create(aula=aula_destino, curso=destino_grupo)
+        destino_mc = MateriaCurso.objects.create(materia=destino, grupo=destino_grupo)
+        ProfesorMateriaCurso.objects.create(partner=self.docente, materia_curso=destino_mc)
+
+        self.client.force_login(coordinator)
+        list_response = self.client.get(
+            reverse("academico:coordinacion_planificacion_list"),
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(list_response.status_code, 200)
+        self.assertContains(list_response, "Copiar temario")
+
+        preview_response = self.client.get(
+            reverse("academico:coordinacion_planificacion_copiar"),
+            {"materia_origen": origen.pk, "materia_destino": destino.pk, "modo": "agregar"},
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(preview_response.status_code, 200)
+        self.assertContains(preview_response, "Temas antiguos")
+        self.assertContains(preview_response, "Temas nuevos")
+        self.assertContains(preview_response, "Introduccion")
+        self.assertContains(preview_response, "Conjuntos")
+        self.assertContains(preview_response, "Operaciones")
+        self.assertContains(preview_response, "Grupo Nuevo")
+        self.assertContains(preview_response, "Aula 202")
+        self.assertContains(preview_response, self.docente.nombre_completo())
+
+        add_response = self.client.post(
+            reverse("academico:coordinacion_planificacion_copiar"),
+            {"materia_origen": origen.pk, "materia_destino": destino.pk, "modo": "agregar"},
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(add_response.status_code, 302)
+        self.assertEqual(
+            list(MateriaTema.objects.filter(materia=destino).order_by("orden").values_list("nombre", flat=True)),
+            ["Introduccion", "Conjuntos", "Funciones"],
+        )
+        self.assertTrue(
+            Tema.objects.filter(planificacion__materia_curso=destino_mc, nombre="Conjuntos").exists()
+        )
+        self.assertTrue(
+            Subtema.objects.filter(tema__planificacion__materia_curso=destino_mc, nombre="Operaciones").exists()
+        )
+
+        replace_response = self.client.post(
+            reverse("academico:coordinacion_planificacion_copiar"),
+            {"materia_origen": origen.pk, "materia_destino": destino.pk, "modo": "reemplazar"},
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(replace_response.status_code, 302)
+        self.assertEqual(
+            list(MateriaTema.objects.filter(materia=destino).order_by("orden").values_list("nombre", flat=True)),
+            ["Conjuntos", "Funciones"],
+        )
+        self.assertFalse(
+            Tema.objects.filter(planificacion__materia_curso=destino_mc, nombre="Introduccion").exists()
+        )
+
+        destino_clase = Clase.objects.create(
+            horario_aula_curso=self.horario_aula_curso,
+            materia_curso=destino_mc,
+            fecha=self.pendiente.fecha + timedelta(days=90),
+            tema=Tema.objects.get(planificacion__materia_curso=destino_mc, nombre="Conjuntos"),
+        )
+        blocked_preview = self.client.get(
+            reverse("academico:coordinacion_planificacion_copiar"),
+            {"materia_origen": origen.pk, "materia_destino": destino.pk, "modo": "reemplazar"},
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(blocked_preview.status_code, 200)
+        self.assertTrue(blocked_preview.context["replace_blocked"])
+        self.assertContains(blocked_preview, "En uso")
+
+        conjuntos_destino = MateriaTema.objects.get(materia=destino, nombre="Conjuntos")
+        funciones_destino = MateriaTema.objects.get(materia=destino, nombre="Funciones")
+        selective_response = self.client.post(
+            reverse("academico:coordinacion_planificacion_copiar"),
+            {
+                "materia_origen": origen.pk,
+                "materia_destino": destino.pk,
+                "modo": "agregar",
+                "selection_submitted": "1",
+                # Intentar desmarcar Conjuntos (en uso) y Funciones (libre)
+                "keep_tema_ids": [],
+                "copy_tema_ids": [str(tema_uno.pk)],
+                "copy_subtema_ids": [],
+            },
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(selective_response.status_code, 302)
+        self.assertTrue(MateriaTema.objects.filter(pk=conjuntos_destino.pk).exists())
+        self.assertFalse(MateriaTema.objects.filter(pk=funciones_destino.pk).exists())
+
+        blocked_replace = self.client.post(
+            reverse("academico:coordinacion_planificacion_copiar"),
+            {"materia_origen": origen.pk, "materia_destino": destino.pk, "modo": "reemplazar"},
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(blocked_replace.status_code, 302)
+        destino_clase.refresh_from_db()
+        self.assertIsNotNone(destino_clase.tema)
+        self.assertEqual(
+            list(MateriaTema.objects.filter(materia=destino).order_by("orden").values_list("nombre", flat=True)),
+            ["Conjuntos"],
+        )
+
+    def test_academic_planning_allows_same_aula_when_other_group_period_does_not_overlap(self):
+        self.make_superuser()
+        old_period = Periodo.objects.create(
+            nombre="Periodo Anterior",
+            fecha_inicio=date(2026, 9, 7),
+            fecha_fin=date(2026, 11, 29),
+            estado="activo",
+        )
+        CursoPeriodo.objects.create(curso=self.curso, periodo=old_period)
+
+        new_period = Periodo.objects.create(
+            nombre="Periodo Nuevo",
+            fecha_inicio=date(2026, 11, 30),
+            fecha_fin=date(2027, 2, 28),
+            estado="activo",
+        )
+        new_curso = Curso.objects.create(nombre="Grupo Nuevo A1", activo=True)
+        CursoPeriodo.objects.create(curso=new_curso, periodo=new_period)
+
+        dia = self.horario_aula_curso.horario_dia.dia
+        selected_date = self.date_for_weekday(new_period, 0)
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("academico:planificacion_academica"),
+            {
+                "planning_action": "add_schedule",
+                "curso": new_curso.pk,
+                "generar_periodo": "on",
+                "schedule_fecha": selected_date.isoformat(),
+                "schedule-aula": self.aula.pk,
+                "schedule-dia": dia.pk,
+                "schedule-hora_inicio": "08:00",
+                "schedule-hora_fin": "09:00",
+            },
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(
+            HorarioAulaCurso.objects.filter(
+                aula_curso__curso=new_curso,
+                aula_curso__aula=self.aula,
+                horario_dia__dia=dia,
+            ).exists()
+        )
+
+    def test_coordinacion_topic_editor_allows_deleting_and_recreating_same_topic_name(self):
+        coordinator = self.create_coordinator()
+        coordinator.user_permissions.add(
+            Permission.objects.get(content_type__app_label="academico", codename="change_tema"),
+            Permission.objects.get(content_type__app_label="academico", codename="view_tema"),
+        )
+        materia_fisica = Materia.objects.create(nombre="Fisica Prueba", nombre_corto="FIS")
+        tema_uno = MateriaTema.objects.create(materia=materia_fisica, nombre="Vectores", orden=1)
+        sub_uno = MateriaSubtema.objects.create(tema=tema_uno, nombre="Vectores en el plano", orden=1)
+        self.client.force_login(coordinator)
+
+        response = self.client.post(
+            reverse("academico:coordinacion_planificacion_materia_editar", args=[materia_fisica.pk]),
+            {
+                "materia": str(materia_fisica.pk),
+                "form-TOTAL_FORMS": "2",
+                "form-INITIAL_FORMS": "0",
+                "form-MIN_NUM_FORMS": "0",
+                "form-MAX_NUM_FORMS": "1000",
+                "form-0-tema_id": str(tema_uno.pk),
+                "form-0-nombre": "Vectores",
+                "form-0-DELETE": "on",
+                "form-0-subtemas-TOTAL_FORMS": "1",
+                "form-0-subtemas-0-id": str(sub_uno.pk),
+                "form-0-subtemas-0-nombre": "Vectores en el plano",
+                "form-1-tema_id": "",
+                "form-1-nombre": "Vectores",
+                "form-1-subtemas-TOTAL_FORMS": "1",
+                "form-1-subtemas-0-id": "",
+                "form-1-subtemas-0-nombre": "Vectores en el espacio",
+            },
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(MateriaTema.objects.filter(materia=materia_fisica, nombre="Vectores").count(), 1)
+        self.assertTrue(
+            MateriaSubtema.objects.filter(tema__materia=materia_fisica, nombre="Vectores en el espacio").exists()
+        )

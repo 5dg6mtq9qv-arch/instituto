@@ -964,6 +964,58 @@ class HorarioDistribucionDetalleView(LoginRequiredMixin, PermissionRequiredMixin
         )
 
 
+def _active_periods_by_curso_ids(curso_ids):
+    periods_by_curso = defaultdict(list)
+    if not curso_ids:
+        return periods_by_curso
+    for cp in CursoPeriodo.objects.select_related("periodo").filter(curso_id__in=curso_ids):
+        periods_by_curso[cp.curso_id].append(cp.periodo)
+    return periods_by_curso
+
+
+def _schedule_candidate_active_ranges(candidate, periods_by_curso):
+    """Return active (fecha_inicio, fecha_fin) ranges for a recurring schedule, or None if unperiodized."""
+    periods = periods_by_curso.get(candidate.aula_curso.curso_id, [])
+    if not periods:
+        return None
+    return [
+        (p.fecha_inicio, p.fecha_fin)
+        for p in periods
+        if p.estado != "cerrado"
+    ]
+
+
+def _recurring_schedule_conflicts_on_dates(candidate, target_dates, periods_by_curso):
+    active_ranges = _schedule_candidate_active_ranges(candidate, periods_by_curso)
+    if active_ranges is not None and not active_ranges:
+        return False
+    if active_ranges is not None:
+        dates_to_check = [
+            d for d in target_dates
+            if any(start <= d <= end for start, end in active_ranges)
+        ]
+    else:
+        dates_to_check = list(target_dates)
+    if not dates_to_check:
+        return False
+    excluded_dates = set(
+        candidate.exclusiones.filter(fecha__in=dates_to_check).values_list("fecha", flat=True)
+    )
+    return any(d not in excluded_dates for d in dates_to_check)
+
+
+def _periods_overlap(ranges_a, ranges_b):
+    if ranges_a is None or ranges_b is None:
+        return True
+    if not ranges_a or not ranges_b:
+        return False
+    return any(
+        start_a <= end_b and end_a >= start_b
+        for start_a, end_a in ranges_a
+        for start_b, end_b in ranges_b
+    )
+
+
 class HorarioDistribucionCreateView(LoginRequiredMixin, PermissionRequiredMixin, View):
     permission_required = "academico.add_horarioaulacurso"
     template_name = "academico/horario_distribucion_form.html"
@@ -1048,21 +1100,35 @@ class HorarioDistribucionCreateView(LoginRequiredMixin, PermissionRequiredMixin,
                 continue
             seen[key] = True
 
-            conflict = (
+            candidates = list(
                 HorarioAulaCurso.objects.select_related(
                     "aula_curso__curso",
                     "horario_dia__horario",
                 )
                 .filter(
                     aula_curso__aula=aula,
+                    aula_curso__curso__activo=True,
                     fecha__isnull=True,
                     horario_dia__dia=dia,
                     horario_dia__horario__hora_inicio__lt=hora_fin,
                     horario_dia__horario__hora_fin__gt=hora_inicio,
                 )
                 .exclude(aula_curso__curso=curso)
-                .first()
             )
+            curso_ids = {curso.pk, *(c.aula_curso.curso_id for c in candidates)}
+            periods_by_curso = _active_periods_by_curso_ids(curso_ids)
+            current_periods = periods_by_curso.get(curso.pk, [])
+            current_ranges = (
+                [(p.fecha_inicio, p.fecha_fin) for p in current_periods if p.estado != "cerrado"]
+                if current_periods
+                else None
+            )
+            conflict = None
+            for candidate in candidates:
+                cand_ranges = _schedule_candidate_active_ranges(candidate, periods_by_curso)
+                if _periods_overlap(current_ranges, cand_ranges):
+                    conflict = candidate
+                    break
             if conflict:
                 horario = conflict.horario_dia.horario
                 form.add_error(
@@ -1682,6 +1748,7 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
             "horario_dia__horario",
         ).filter(
             aula_curso__aula=aula,
+            aula_curso__curso__activo=True,
             horario_dia__dia=dia,
             horario_dia__horario__hora_inicio__lt=hora_fin,
             horario_dia__horario__hora_fin__gt=hora_inicio,
@@ -1692,30 +1759,43 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
             period_dates = self.period_dates_for_day(curso_periodo.periodo, dia.dia)
             if recurrence_start:
                 period_dates = [item for item in period_dates if item >= recurrence_start]
+            candidate_list = list(conflicts.filter(Q(fecha__isnull=True) | Q(fecha__in=period_dates)))
+            periods_by_curso = _active_periods_by_curso_ids(
+                {c.aula_curso.curso_id for c in candidate_list if c.fecha is None}
+            )
             conflict = None
-            for candidate in conflicts.filter(Q(fecha__isnull=True) | Q(fecha__in=period_dates)):
+            for candidate in candidate_list:
                 if candidate.fecha:
                     conflict = candidate
                     break
-                excluded_dates = set(
-                    candidate.exclusiones.filter(fecha__in=period_dates).values_list("fecha", flat=True)
-                )
-                if any(item not in excluded_dates for item in period_dates):
+                if _recurring_schedule_conflicts_on_dates(candidate, period_dates, periods_by_curso):
                     conflict = candidate
                     break
         else:
-            conflicts = conflicts.annotate(
-                excluded_on_date=Exists(
-                    HorarioAulaCursoExclusion.objects.filter(
-                        horario_aula_curso_id=OuterRef("pk"),
-                        fecha=fecha_horario,
+            candidate_list = list(
+                conflicts.annotate(
+                    excluded_on_date=Exists(
+                        HorarioAulaCursoExclusion.objects.filter(
+                            horario_aula_curso_id=OuterRef("pk"),
+                            fecha=fecha_horario,
+                        )
                     )
+                ).filter(
+                    Q(fecha=fecha_horario)
+                    | Q(fecha__isnull=True, excluded_on_date=False)
                 )
-            ).filter(
-                Q(fecha=fecha_horario)
-                | Q(fecha__isnull=True, excluded_on_date=False)
             )
-            conflict = conflicts.first()
+            periods_by_curso = _active_periods_by_curso_ids(
+                {c.aula_curso.curso_id for c in candidate_list if c.fecha is None}
+            )
+            conflict = None
+            for candidate in candidate_list:
+                if candidate.fecha == fecha_horario:
+                    conflict = candidate
+                    break
+                if _recurring_schedule_conflicts_on_dates(candidate, [fecha_horario], periods_by_curso):
+                    conflict = candidate
+                    break
         if not conflict:
             return False
 
@@ -3408,6 +3488,19 @@ class CoordinacionPlanificacionListView(TemasAsignadosMixin, CoordinacionRequire
                     profesor_materia_cursos__partner__nombre__icontains=q,
                 )
             )
+        can_copy_temario = request.user.has_perm("academico.copy_materiatema")
+        copy_source_materias = (
+            Materia.objects.annotate(temas_total=Count("temas_base", distinct=True))
+            .filter(temas_total__gt=0)
+            .order_by("nombre")
+            if can_copy_temario
+            else Materia.objects.none()
+        )
+        copy_target_materias = (
+            self.get_materias_permitidas().order_by("nombre")
+            if can_copy_temario
+            else Materia.objects.none()
+        )
         return render(
             request,
             self.template_name,
@@ -3417,8 +3510,348 @@ class CoordinacionPlanificacionListView(TemasAsignadosMixin, CoordinacionRequire
                 "moodle_bulk_items": self.get_materias_curso_permitidas()
                 .select_related("materia", "grupo")
                 .order_by("grupo__nombre", "materia__nombre"),
+                "copy_source_materias": copy_source_materias,
+                "copy_target_materias": copy_target_materias,
             },
         )
+
+
+class CoordinacionCopiarTemarioView(TemasAsignadosMixin, CoordinacionRequiredMixin, View):
+    permission_required = "academico.copy_materiatema"
+    template_name = "academico/coordinacion_copiar_temario_confirmar.html"
+
+    def get_selected_materias(self, params):
+        origen_id = params.get("materia_origen")
+        destino_id = params.get("materia_destino")
+        modo = params.get("modo") or "agregar"
+        if modo not in {"agregar", "reemplazar"}:
+            modo = "agregar"
+
+        materia_origen = Materia.objects.filter(pk=origen_id).first() if origen_id and origen_id.isdigit() else None
+        materia_destino = (
+            self.get_materias_permitidas().filter(pk=destino_id).first()
+            if destino_id and destino_id.isdigit()
+            else None
+        )
+        return materia_origen, materia_destino, modo
+
+    def has_assigned_plannings(self, materia_destino):
+        return Clase.objects.filter(
+            materia_curso__materia=materia_destino
+        ).filter(
+            Q(tema__isnull=False)
+            | Q(subtema__isnull=False)
+            | Q(clase_temas__isnull=False)
+            | Q(clase_subtemas__isnull=False)
+            | ~Q(estado_planificacion="pendiente")
+        ).exists()
+
+    def get_in_use_base_ids(self, materia_destino):
+        planned_classes = Clase.objects.filter(materia_curso__materia=materia_destino)
+        tema_ids = set()
+        subtema_ids = set()
+
+        tema_ids.update(
+            planned_classes.filter(tema__materia_tema_id__isnull=False).values_list(
+                "tema__materia_tema_id", flat=True
+            )
+        )
+        tema_ids.update(
+            planned_classes.filter(clase_temas__tema__materia_tema_id__isnull=False).values_list(
+                "clase_temas__tema__materia_tema_id", flat=True
+            )
+        )
+        subtema_ids.update(
+            planned_classes.filter(subtema__materia_subtema_id__isnull=False).values_list(
+                "subtema__materia_subtema_id", flat=True
+            )
+        )
+        subtema_ids.update(
+            planned_classes.filter(clase_subtemas__subtema__materia_subtema_id__isnull=False).values_list(
+                "clase_subtemas__subtema__materia_subtema_id", flat=True
+            )
+        )
+        return tema_ids, subtema_ids
+
+    def build_preview_context(self, materia_origen, materia_destino, modo):
+        temas_origen = list(
+            MateriaTema.objects.filter(materia=materia_origen)
+            .prefetch_related("subtemas_base")
+            .order_by("orden", "nombre")
+        )
+        temas_destino = list(
+            MateriaTema.objects.filter(materia=materia_destino)
+            .prefetch_related("subtemas_base")
+            .order_by("orden", "nombre")
+        )
+        in_use_tema_ids, in_use_subtema_ids = self.get_in_use_base_ids(materia_destino)
+        origen_by_name = {item.nombre.strip().lower(): item for item in temas_origen}
+        destino_by_name = {item.nombre.strip().lower(): item for item in temas_destino}
+        destino_subtemas_by_tema = {
+            item.nombre.strip().lower(): {sub.nombre.strip().lower() for sub in item.subtemas_base.all()}
+            for item in temas_destino
+        }
+
+        destino_temas_preview = []
+        for item in temas_destino:
+            key = item.nombre.strip().lower()
+            tema_in_use = item.pk in in_use_tema_ids
+            if modo == "reemplazar" and not tema_in_use:
+                action = "replace"
+            elif key in origen_by_name:
+                action = "merge"
+            else:
+                action = "keep"
+            subtemas_list = []
+            for sub in item.subtemas_base.order_by("orden", "nombre"):
+                sub_in_use = sub.pk in in_use_subtema_ids
+                subtemas_list.append(
+                    {
+                        "id": sub.pk,
+                        "nombre": sub.nombre,
+                        "in_use": sub_in_use,
+                        "checked": True if modo != "reemplazar" or sub_in_use else False,
+                    }
+                )
+            destino_temas_preview.append(
+                {
+                    "id": item.pk,
+                    "orden": item.orden,
+                    "nombre": item.nombre,
+                    "action": action,
+                    "in_use": tema_in_use,
+                    "checked": True if modo != "reemplazar" or tema_in_use else False,
+                    "subtemas": subtemas_list,
+                }
+            )
+
+        origen_temas_preview = []
+        new_temas_count = 0
+        new_subtemas_count = 0
+        for item in temas_origen:
+            key = item.nombre.strip().lower()
+            is_new_tema = modo == "reemplazar" or key not in destino_by_name
+            if is_new_tema:
+                new_temas_count += 1
+            existing_subs = set() if modo == "reemplazar" else destino_subtemas_by_tema.get(key, set())
+            subtemas_preview = []
+            tema_new_subs = 0
+            for sub in item.subtemas_base.order_by("orden", "nombre"):
+                is_new_sub = modo == "reemplazar" or sub.nombre.strip().lower() not in existing_subs
+                if is_new_sub:
+                    tema_new_subs += 1
+                    new_subtemas_count += 1
+                subtemas_preview.append(
+                    {
+                        "id": sub.pk,
+                        "nombre": sub.nombre,
+                        "is_new": is_new_sub,
+                    }
+                )
+            origen_temas_preview.append(
+                {
+                    "id": item.pk,
+                    "orden": item.orden,
+                    "nombre": item.nombre,
+                    "is_new": is_new_tema,
+                    "new_subtemas_count": tema_new_subs,
+                    "subtemas": subtemas_preview,
+                }
+            )
+
+        target_materia_cursos = (
+            MateriaCurso.objects.select_related("materia", "grupo")
+            .prefetch_related(
+                Prefetch(
+                    "grupo__aula_cursos",
+                    queryset=AulaCurso.objects.select_related("aula").order_by("aula__nombre"),
+                ),
+                Prefetch(
+                    "profesor_materia_cursos",
+                    queryset=ProfesorMateriaCurso.objects.select_related("partner")
+                    .filter(auto_generada_por_clases=False)
+                    .order_by("partner__nombre"),
+                ),
+            )
+            .annotate(temas_total=Count("planificaciones__temas_planificacion", distinct=True))
+            .filter(materia=materia_destino)
+            .order_by("grupo__nombre")
+        )
+        affected_groups = []
+        for mc in target_materia_cursos:
+            aulas = sorted({ac.aula.nombre for ac in mc.grupo.aula_cursos.all() if ac.aula_id})
+            docentes = [pmc.partner.nombre_completo() for pmc in mc.profesor_materia_cursos.all()]
+            affected_groups.append(
+                {
+                    "grupo_nombre": mc.grupo.nombre,
+                    "aulas_label": ", ".join(aulas) or "Sin aula asignada",
+                    "docentes_label": ", ".join(docentes) or "Sin docente asignado",
+                    "temas_count": mc.temas_total,
+                }
+            )
+
+        replace_blocked = modo == "reemplazar" and self.has_assigned_plannings(materia_destino)
+        return {
+            "title": "Confirmar copia de temario",
+            "materia_origen": materia_origen,
+            "materia_destino": materia_destino,
+            "modo": modo,
+            "replace_blocked": replace_blocked,
+            "destino_temas_preview": destino_temas_preview,
+            "origen_temas_preview": origen_temas_preview,
+            "affected_groups": affected_groups,
+            "summary": {
+                "new_temas_count": new_temas_count,
+                "new_subtemas_count": new_subtemas_count,
+            },
+        }
+
+    def get(self, request, *args, **kwargs):
+        materia_origen, materia_destino, modo = self.get_selected_materias(request.GET)
+        if not materia_origen or not materia_destino:
+            messages.error(request, "Selecciona una materia de origen y una materia de destino válidas.")
+            return redirect("academico:coordinacion_planificacion_list")
+        if materia_origen.pk == materia_destino.pk:
+            messages.error(request, "La materia de origen y la de destino deben ser diferentes.")
+            return redirect("academico:coordinacion_planificacion_list")
+        if not MateriaTema.objects.filter(materia=materia_origen).exists():
+            messages.error(request, f"La materia {materia_origen} no tiene temas registrados para copiar.")
+            return redirect("academico:coordinacion_planificacion_list")
+        return render(request, self.template_name, self.build_preview_context(materia_origen, materia_destino, modo))
+
+    def post(self, request, *args, **kwargs):
+        materia_origen, materia_destino, modo = self.get_selected_materias(request.POST)
+        if not materia_origen or not materia_destino:
+            messages.error(request, "Selecciona una materia de origen y una materia de destino válidas.")
+            return redirect("academico:coordinacion_planificacion_list")
+        if materia_origen.pk == materia_destino.pk:
+            messages.error(request, "La materia de origen y la de destino deben ser diferentes.")
+            return redirect("academico:coordinacion_planificacion_list")
+
+        temas_origen = list(
+            MateriaTema.objects.filter(materia=materia_origen)
+            .prefetch_related("subtemas_base")
+            .order_by("orden", "nombre")
+        )
+        if not temas_origen:
+            messages.error(request, f"La materia {materia_origen} no tiene temas registrados para copiar.")
+            return redirect("academico:coordinacion_planificacion_list")
+
+        selection_submitted = request.POST.get("selection_submitted") == "1"
+        keep_tema_ids = {
+            int(val) for val in request.POST.getlist("keep_tema_ids") if str(val).isdigit()
+        }
+        keep_subtema_ids = {
+            int(val) for val in request.POST.getlist("keep_subtema_ids") if str(val).isdigit()
+        }
+        copy_tema_ids = {
+            int(val) for val in request.POST.getlist("copy_tema_ids") if str(val).isdigit()
+        }
+        copy_subtema_ids = {
+            int(val) for val in request.POST.getlist("copy_subtema_ids") if str(val).isdigit()
+        }
+
+        temas_copiados = 0
+        subtemas_copiados = 0
+        temas_eliminados = 0
+        with transaction.atomic():
+            if selection_submitted:
+                in_use_tema_ids, in_use_subtema_ids = self.get_in_use_base_ids(materia_destino)
+                protected_tema_ids = keep_tema_ids | in_use_tema_ids
+                temas_a_borrar = MateriaTema.objects.filter(materia=materia_destino).exclude(
+                    pk__in=protected_tema_ids
+                )
+                temas_eliminados = temas_a_borrar.count()
+                temas_a_borrar.delete()
+
+                for tema_restante in MateriaTema.objects.filter(materia=materia_destino):
+                    protected_sub_ids = keep_subtema_ids | in_use_subtema_ids
+                    tema_restante.subtemas_base.exclude(pk__in=protected_sub_ids).delete()
+
+                next_tema_order = (
+                    MateriaTema.objects.filter(materia=materia_destino).aggregate(max_order=Max("orden"))["max_order"]
+                    or 0
+                ) + 1
+            elif modo == "reemplazar":
+                if self.has_assigned_plannings(materia_destino):
+                    messages.error(
+                        request,
+                        (
+                            f"No se puede reemplazar el temario de {materia_destino} porque ya tiene "
+                            "planificaciones o clases asignadas. Usa el modo 'Agregar' para conservarlas."
+                        ),
+                    )
+                    return redirect("academico:coordinacion_planificacion_list")
+                temas_eliminados = MateriaTema.objects.filter(materia=materia_destino).count()
+                MateriaTema.objects.filter(materia=materia_destino).delete()
+                next_tema_order = 1
+            else:
+                next_tema_order = (
+                    MateriaTema.objects.filter(materia=materia_destino).aggregate(max_order=Max("orden"))["max_order"]
+                    or 0
+                ) + 1
+
+            for tema_origen in temas_origen:
+                subtemas_origen = list(tema_origen.subtemas_base.order_by("orden", "nombre"))
+                if selection_submitted:
+                    selected_subtemas = [sub for sub in subtemas_origen if sub.pk in copy_subtema_ids]
+                    if tema_origen.pk not in copy_tema_ids and not selected_subtemas:
+                        continue
+                else:
+                    selected_subtemas = subtemas_origen
+
+                tema_destino = MateriaTema.objects.filter(
+                    materia=materia_destino,
+                    nombre__iexact=tema_origen.nombre,
+                ).first()
+                if tema_destino is None:
+                    tema_destino = MateriaTema.objects.create(
+                        materia=materia_destino,
+                        nombre=tema_origen.nombre,
+                        detalle=tema_origen.detalle,
+                        orden=next_tema_order,
+                    )
+                    next_tema_order += 1
+                    temas_copiados += 1
+                    next_subtema_order = 1
+                else:
+                    if not tema_destino.detalle and tema_origen.detalle:
+                        tema_destino.detalle = tema_origen.detalle
+                        tema_destino.save(update_fields=["detalle"])
+                    next_subtema_order = (
+                        tema_destino.subtemas_base.aggregate(max_order=Max("orden"))["max_order"] or 0
+                    ) + 1
+
+                for subtema_origen in selected_subtemas:
+                    if tema_destino.subtemas_base.filter(nombre__iexact=subtema_origen.nombre).exists():
+                        continue
+                    MateriaSubtema.objects.create(
+                        tema=tema_destino,
+                        nombre=subtema_origen.nombre,
+                        descripcion=subtema_origen.descripcion,
+                        orden=next_subtema_order,
+                    )
+                    next_subtema_order += 1
+                    subtemas_copiados += 1
+
+            target_materia_cursos = list(
+                MateriaCurso.objects.select_related("materia", "grupo")
+                .filter(materia=materia_destino)
+                .order_by("grupo__nombre")
+            )
+            for target_materia_curso in target_materia_cursos:
+                sync_materia_temas_to_materia_curso(target_materia_curso)
+
+        messages.success(
+            request,
+            (
+                f"Temario actualizado en {materia_destino}: "
+                f"{temas_copiados} tema(s) y {subtemas_copiados} subtema(s) agregado(s), "
+                f"{temas_eliminados} tema(s) antiguo(s) eliminado(s), "
+                f"aplicado en {len(target_materia_cursos)} grupo(s)."
+            ),
+        )
+        return redirect("academico:coordinacion_planificacion_list")
 
 
 class MoodleAccesosExcelView(TemasAsignadosMixin, CoordinacionRequiredMixin, View):
@@ -3763,6 +4196,16 @@ class CoordinacionPlanificacionEditorView(TemasAsignadosMixin, CoordinacionRequi
 
     def save_materia_topics(self, materia, formset):
         kept_tema_ids = set()
+        active_tema_ids = {
+            int(tema_form.cleaned_data["tema_id"])
+            for tema_form in formset
+            if not tema_form.cleaned_data.get("DELETE")
+            and tema_form.has_topic_data()
+            and tema_form.cleaned_data.get("tema_id")
+            and str(tema_form.cleaned_data.get("tema_id")).isdigit()
+        }
+        MateriaTema.objects.filter(materia=materia).exclude(pk__in=active_tema_ids).delete()
+
         for tema_index, tema_form in enumerate(formset):
             if tema_form.cleaned_data.get("DELETE") or not tema_form.has_topic_data():
                 continue
@@ -3782,16 +4225,24 @@ class CoordinacionPlanificacionEditorView(TemasAsignadosMixin, CoordinacionRequi
             kept_tema_ids.add(materia_tema.pk)
 
             submitted_subtemas = self.get_subtemas_from_post(tema_index)
+            active_subtema_ids = {
+                int(subtema_data["id"])
+                for subtema_data in submitted_subtemas
+                if not subtema_data["delete"]
+                and subtema_data["nombre"]
+                and subtema_data["id"]
+                and str(subtema_data["id"]).isdigit()
+            }
+            materia_tema.subtemas_base.exclude(pk__in=active_subtema_ids).delete()
+
             kept_subtema_ids = set()
             for subtema_order, subtema_data in enumerate(submitted_subtemas, start=1):
                 subtema_nombre = subtema_data["nombre"]
+                if subtema_data["delete"] or not subtema_nombre:
+                    continue
                 materia_subtema = None
                 if subtema_data["id"]:
                     materia_subtema = materia_tema.subtemas_base.filter(pk=subtema_data["id"]).first()
-                if subtema_data["delete"] or not subtema_nombre:
-                    if materia_subtema:
-                        materia_subtema.delete()
-                    continue
                 if materia_subtema is None:
                     materia_subtema = materia_tema.subtemas_base.filter(nombre__iexact=subtema_nombre).first()
                 if materia_subtema is None:

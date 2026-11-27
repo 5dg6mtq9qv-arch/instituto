@@ -61,6 +61,17 @@
           </button>
         </form>
       {% endif %}
+      {% if perms.academico.copy_materiatema %}
+        <button
+          class="btn btn-outline-secondary"
+          type="button"
+          data-bs-toggle="modal"
+          data-bs-target="#copyTemarioModal"
+        >
+          <i class="ri-file-copy-line"></i>
+          <span>Copiar temario</span>
+        </button>
+      {% endif %}
       <a class="btn btn-primary-600 list-create-btn" href="{% url 'academico:coordinacion_planificacion_nueva' %}">
         <i class="ri-add-line"></i>
         <span>Nuevo tema</span>
@@ -77,6 +88,51 @@
           data-label="{{ item.materia }} – {{ item.grupo }}"
         ></span>
       {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if perms.academico.copy_materiatema %}
+    <div class="modal fade" id="copyTemarioModal" tabindex="-1" aria-labelledby="copyTemarioModalLabel" aria-hidden="true">
+      <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+          <form method="get" action="{% url 'academico:coordinacion_planificacion_copiar' %}">
+            <div class="modal-header">
+              <h5 class="modal-title" id="copyTemarioModalLabel">Copiar temario entre materias</h5>
+              <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button>
+            </div>
+            <div class="modal-body d-grid gap-3">
+              <p class="text-muted small mb-0">
+                Selecciona el origen y destino para revisar qué temas, subtemas, grupos y aulas cambiarán antes de confirmar.
+              </p>
+              <div>
+                <label class="form-label" for="copy-materia-origen">Copiar desde (materia origen)</label>
+                <select class="form-select" id="copy-materia-origen" name="materia_origen" required>
+                  <option value="">Selecciona una materia con temario...</option>
+                  {% for materia in copy_source_materias %}
+                    <option value="{{ materia.pk }}">{{ materia.nombre }} ({{ materia.temas_total }} tema{{ materia.temas_total|pluralize }})</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div>
+                <label class="form-label" for="copy-materia-destino">Pegar en (materia destino)</label>
+                <select class="form-select" id="copy-materia-destino" name="materia_destino" required>
+                  <option value="">Selecciona la materia destino...</option>
+                  {% for materia in copy_target_materias %}
+                    <option value="{{ materia.pk }}">{{ materia.nombre }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+              <button type="submit" class="btn btn-primary-600">
+                <i class="ri-eye-line"></i>
+                <span>Revisar cambios</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
     </div>
   {% endif %}
 

@@ -1,0 +1,323 @@
+{% extends "web/base.html" %}
+
+{% block title %}{{ title }} | Instituto{% endblock %}
+
+{% block content %}
+  <header class="page-header">
+    <div>
+      <p class="eyebrow">Coordinacion</p>
+      <h1>{{ title }}</h1>
+    </div>
+    <div class="topbar-actions">
+      <a class="btn btn-outline-secondary" href="{% url 'academico:coordinacion_planificacion_list' %}">
+        <i class="ri-arrow-left-line"></i>
+        <span>Volver</span>
+      </a>
+    </div>
+  </header>
+
+  <section class="panel mb-3">
+    <div class="row g-3 align-items-center">
+      <div class="col-md-4">
+        <span class="text-muted small d-block">Materia origen (temario a copiar)</span>
+        <strong class="fs-6">{{ materia_origen.nombre }}</strong>
+        <div class="text-muted small">{{ origen_temas_preview|length }} tema(s)</div>
+      </div>
+      <div class="col-md-4">
+        <span class="text-muted small d-block">Materia destino (donde se aplicará)</span>
+        <strong class="fs-6">{{ materia_destino.nombre }}</strong>
+        <div class="text-muted small">{{ destino_temas_preview|length }} tema(s) actuales</div>
+      </div>
+      <div class="col-md-4">
+        <span class="text-muted small d-block">Grupos / Cursos afectados</span>
+        <strong class="fs-6">{{ affected_groups|length }} grupo(s)</strong>
+        <div class="text-muted small">Selecciona abajo qué conservar, eliminar y copiar</div>
+      </div>
+    </div>
+
+    {% if replace_blocked %}
+      <div class="alert alert-warning mt-3 mb-0">
+        <strong>Protección activa en {{ materia_destino.nombre }}:</strong>
+        los temas o subtemas marcados como <strong>En uso</strong> ya tienen planificaciones o clases asignadas y no se eliminarán. Puedes desmarcar los que no estén en uso y seleccionar qué temas nuevos copiar.
+      </div>
+    {% endif %}
+  </section>
+
+  <form method="post" action="{% url 'academico:coordinacion_planificacion_copiar' %}" data-copy-confirm-form>
+    {% csrf_token %}
+    <input type="hidden" name="materia_origen" value="{{ materia_origen.pk }}">
+    <input type="hidden" name="materia_destino" value="{{ materia_destino.pk }}">
+    <input type="hidden" name="modo" value="{{ modo }}">
+    <input type="hidden" name="selection_submitted" value="1">
+
+    <div class="row g-3 mb-3">
+      <div class="col-lg-6">
+        <section class="panel h-100" data-topic-panel="keep">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+            <div>
+              <h2 class="h5 mb-0">Temas antiguos (actuales en {{ materia_destino.nombre }})</h2>
+              <small class="text-muted">Marca los que deseas <strong>conservar</strong>; desmarca los que quieras <strong>eliminar</strong>.</small>
+            </div>
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-outline-secondary btn-sm" data-toggle-all="keep" data-checked="true">Conservar todos</button>
+              <button type="button" class="btn btn-outline-danger btn-sm" data-toggle-all="keep" data-checked="false">Eliminar libres</button>
+            </div>
+          </div>
+
+          {% if destino_temas_preview %}
+            <div class="d-grid gap-2">
+              {% for item in destino_temas_preview %}
+                <div class="border rounded p-3" data-topic-card="keep">
+                  <div class="d-flex justify-content-between align-items-start gap-2">
+                    <label class="form-check d-flex align-items-start gap-2 mb-0 flex-grow-1" style="cursor: pointer;">
+                      {% if item.in_use %}
+                        <input type="hidden" name="keep_tema_ids" value="{{ item.id }}">
+                      {% endif %}
+                      <input
+                        class="form-check-input mt-1"
+                        type="checkbox"
+                        name="keep_tema_ids"
+                        value="{{ item.id }}"
+                        data-parent-check="keep"
+                        {% if item.checked %}checked{% endif %}
+                        {% if item.in_use %}disabled{% endif %}
+                      >
+                      <span class="fw-bold">{{ item.orden }}. {{ item.nombre }}</span>
+                    </label>
+                    {% if item.in_use %}
+                      <span class="badge bg-warning text-dark">En uso</span>
+                    {% else %}
+                      <span class="badge bg-secondary-subtle text-secondary" data-keep-badge>{% if item.checked %}Se conserva{% else %}Se eliminará{% endif %}</span>
+                    {% endif %}
+                  </div>
+                  {% if item.subtemas %}
+                    <ul class="list-unstyled mb-0 mt-2 ps-4 small d-grid gap-1">
+                      {% for sub in item.subtemas %}
+                        <li class="d-flex align-items-center justify-content-between gap-2">
+                          <label class="form-check d-flex align-items-center gap-2 mb-0" style="cursor: pointer;">
+                            {% if sub.in_use %}
+                              <input type="hidden" name="keep_subtema_ids" value="{{ sub.id }}">
+                            {% endif %}
+                            <input
+                              class="form-check-input"
+                              type="checkbox"
+                              name="keep_subtema_ids"
+                              value="{{ sub.id }}"
+                              data-child-check="keep"
+                              {% if sub.checked %}checked{% endif %}
+                              {% if sub.in_use %}disabled{% endif %}
+                            >
+                            <span>{{ sub.nombre }}</span>
+                          </label>
+                          {% if sub.in_use %}
+                            <span class="badge bg-warning-subtle text-warning-emphasis">En uso</span>
+                          {% endif %}
+                        </li>
+                      {% endfor %}
+                    </ul>
+                  {% else %}
+                    <p class="mb-0 mt-2 ps-4 small text-muted">Sin subtemas.</p>
+                  {% endif %}
+                </div>
+              {% endfor %}
+            </div>
+          {% else %}
+            <p class="text-muted mb-0">La materia destino aún no tiene temas registrados.</p>
+          {% endif %}
+        </section>
+      </div>
+
+      <div class="col-lg-6">
+        <section class="panel h-100" data-topic-panel="copy">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+            <div>
+              <h2 class="h5 mb-0">Temas nuevos (desde {{ materia_origen.nombre }})</h2>
+              <small class="text-muted">Marca los temas y subtemas que deseas <strong>copiar</strong>.</small>
+            </div>
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-outline-primary btn-sm" data-toggle-all="copy" data-checked="true">Seleccionar todos</button>
+              <button type="button" class="btn btn-outline-secondary btn-sm" data-toggle-all="copy" data-checked="false">Ninguno</button>
+            </div>
+          </div>
+
+          <div class="d-grid gap-2">
+            {% for item in origen_temas_preview %}
+              <div class="border rounded p-3" data-topic-card="copy">
+                <div class="d-flex justify-content-between align-items-start gap-2">
+                  <label class="form-check d-flex align-items-start gap-2 mb-0 flex-grow-1" style="cursor: pointer;">
+                    <input
+                      class="form-check-input mt-1"
+                      type="checkbox"
+                      name="copy_tema_ids"
+                      value="{{ item.id }}"
+                      data-parent-check="copy"
+                      checked
+                    >
+                    <span class="fw-bold">{{ item.orden }}. {{ item.nombre }}</span>
+                  </label>
+                  {% if item.is_new %}
+                    <span class="badge bg-success-subtle text-success">Nuevo tema</span>
+                  {% elif item.new_subtemas_count > 0 %}
+                    <span class="badge bg-info-subtle text-info">+{{ item.new_subtemas_count }} subtema(s) nuevo(s)</span>
+                  {% else %}
+                    <span class="badge bg-secondary-subtle text-secondary">Ya existe</span>
+                  {% endif %}
+                </div>
+                {% if item.subtemas %}
+                  <ul class="list-unstyled mb-0 mt-2 ps-4 small d-grid gap-1">
+                    {% for sub in item.subtemas %}
+                      <li class="d-flex align-items-center gap-2">
+                        <label class="form-check d-flex align-items-center gap-2 mb-0" style="cursor: pointer;">
+                          <input
+                            class="form-check-input"
+                            type="checkbox"
+                            name="copy_subtema_ids"
+                            value="{{ sub.id }}"
+                            data-child-check="copy"
+                            checked
+                          >
+                          <span class="{% if sub.is_new %}text-success fw-semibold{% else %}text-muted{% endif %}">
+                            {{ sub.nombre }}
+                            {% if sub.is_new %}<span class="ms-1">(Nuevo)</span>{% else %}<span class="ms-1">(Existente)</span>{% endif %}
+                          </span>
+                        </label>
+                      </li>
+                    {% endfor %}
+                  </ul>
+                {% else %}
+                  <p class="mb-0 mt-2 ps-4 small text-muted">Sin subtemas.</p>
+                {% endif %}
+              </div>
+            {% endfor %}
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <section class="panel mb-3">
+      <div class="d-flex justify-content-between align-items-center mb-3">
+        <div>
+          <h2 class="h5 mb-0">Grupos, aulas y docentes donde se aplicará</h2>
+          <small class="text-muted">Cursos que tienen asignada la materia {{ materia_destino.nombre }}</small>
+        </div>
+        <span class="badge bg-light text-dark border">{{ affected_groups|length }} grupo(s)</span>
+      </div>
+
+      {% if affected_groups %}
+        <div class="table-responsive">
+          <table class="table table-hover align-middle app-table mb-0">
+            <thead>
+              <tr>
+                <th>Grupo / Curso</th>
+                <th>Aulas</th>
+                <th>Docentes asignados</th>
+                <th>Temas actuales en el grupo</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for group in affected_groups %}
+                <tr>
+                  <td><strong>{{ group.grupo_nombre }}</strong></td>
+                  <td>{{ group.aulas_label }}</td>
+                  <td>{{ group.docentes_label }}</td>
+                  <td>{{ group.temas_count }} tema(s)</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">
+          Aún no hay grupos asignados a <strong>{{ materia_destino.nombre }}</strong>. El temario se guardará en la materia base y se aplicará automáticamente cuando la asignes a un grupo.
+        </p>
+      {% endif %}
+    </section>
+
+    <section class="panel">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <div class="text-muted small" data-selection-summary>
+          Se copiarán <strong data-copy-count>{{ origen_temas_preview|length }}</strong> tema(s) seleccionado(s) hacia <strong>{{ materia_destino.nombre }}</strong>
+          y se eliminarán <strong data-delete-count>0</strong> tema(s) antiguo(s) desmarcado(s).
+        </div>
+        <div class="d-flex gap-2">
+          <a class="btn btn-outline-secondary" href="{% url 'academico:coordinacion_planificacion_list' %}">Cancelar</a>
+          <button type="submit" class="btn btn-primary-600">
+            <i class="ri-check-line"></i>
+            <span>Confirmar y aplicar cambios</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </form>
+{% endblock %}
+
+{% block extra_scripts %}
+  <script>
+    (function () {
+      const form = document.querySelector("[data-copy-confirm-form]");
+      if (!form) return;
+
+      function updateCardBadge(card) {
+        if (card.dataset.topicCard !== "keep") return;
+        const parent = card.querySelector("[data-parent-check='keep']");
+        const badge = card.querySelector("[data-keep-badge]");
+        if (!parent || !badge) return;
+        if (parent.checked) {
+          badge.textContent = "Se conserva";
+          badge.className = "badge bg-secondary-subtle text-secondary";
+        } else {
+          badge.textContent = "Se eliminará";
+          badge.className = "badge bg-danger-subtle text-danger";
+        }
+      }
+
+      function updateSummary() {
+        const copyCount = form.querySelectorAll("[data-parent-check='copy']:checked").length;
+        const deleteCount = form.querySelectorAll("[data-parent-check='keep']:not(:disabled):not(:checked)").length;
+        const copyEl = form.querySelector("[data-copy-count]");
+        const deleteEl = form.querySelector("[data-delete-count]");
+        if (copyEl) copyEl.textContent = String(copyCount);
+        if (deleteEl) deleteEl.textContent = String(deleteCount);
+      }
+
+      form.addEventListener("change", function (event) {
+        const target = event.target;
+        if (!(target instanceof HTMLInputElement)) return;
+        const card = target.closest("[data-topic-card]");
+        if (!card) return;
+        const kind = card.dataset.topicCard;
+
+        if (target.matches("[data-parent-check]")) {
+          card.querySelectorAll(`[data-child-check='${kind}']:not(:disabled)`).forEach(function (child) {
+            child.checked = target.checked;
+          });
+          updateCardBadge(card);
+        } else if (target.matches("[data-child-check]")) {
+          const parent = card.querySelector(`[data-parent-check='${kind}']:not(:disabled)`);
+          if (parent && target.checked) {
+            parent.checked = true;
+            updateCardBadge(card);
+          }
+        }
+        updateSummary();
+      });
+
+      form.querySelectorAll("[data-toggle-all]").forEach(function (button) {
+        button.addEventListener("click", function () {
+          const kind = button.dataset.toggleAll;
+          const checked = button.dataset.checked === "true";
+          form.querySelectorAll(`[data-topic-card='${kind}']`).forEach(function (card) {
+            card.querySelectorAll("input[type='checkbox']:not(:disabled)").forEach(function (box) {
+              box.checked = checked;
+            });
+            updateCardBadge(card);
+          });
+          updateSummary();
+        });
+      });
+
+      form.querySelectorAll("[data-topic-card='keep']").forEach(updateCardBadge);
+      updateSummary();
+    })();
+  </script>
+{% endblock %}
