@@ -4151,6 +4151,7 @@ dd {
   box-shadow: 0 2px 16px rgba(15, 39, 75, 0.04) !important;
   height: 70px;
   padding: 14px 28px;
+  z-index: 95;
 }
 
 .navbar-search input {

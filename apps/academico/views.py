@@ -2068,11 +2068,23 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
                 cursor.execute("DELETE FROM academico.clase_recursos WHERE clase_id = %s", [clase_id])
 
     def get_context(self, schedule_form=None, schedule_action=None):
-        cursos = Curso.objects.filter(activo=True).order_by("nombre")
+        today = timezone.localdate()
+        selected_curso_id = self.request.GET.get("curso") or self.request.POST.get("curso") or ""
+        active_or_upcoming_filter = Q(curso_periodos__isnull=True) | Q(
+            curso_periodos__periodo__estado="activo",
+            curso_periodos__periodo__fecha_fin__gte=today,
+        )
+        if str(selected_curso_id).isdigit():
+            active_or_upcoming_filter |= Q(pk=int(selected_curso_id))
+        cursos = (
+            Curso.objects.filter(activo=True)
+            .filter(active_or_upcoming_filter)
+            .distinct()
+            .order_by("nombre")
+        )
         materias = list(Materia.objects.order_by("nombre"))
         materias_asignables = []
         docentes = list(Partner.objects.filter(es_docente=True, activo=True).order_by("nombre"))
-        selected_curso_id = self.request.GET.get("curso") or self.request.POST.get("curso") or ""
         selected_curso = None
         selected_curso_periodo = None
         unassigned_alert = None
@@ -2285,6 +2297,88 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
                         rows.append({"fecha": current_date, "dia": day_name, "blocks": blocks})
                     current_date += timedelta(days=1)
 
+            calendar_min_hour = 7
+            calendar_max_hour = 20
+            calendar_first_hour = 14
+            if horarios:
+                min_h = min(h.horario_dia.horario.hora_inicio.hour for h in horarios)
+                max_h = max(
+                    h.horario_dia.horario.hora_fin.hour + (1 if h.horario_dia.horario.hora_fin.minute else 0)
+                    for h in horarios
+                )
+                calendar_min_hour = max(7, min_h - 1)
+                calendar_max_hour = min(22, max(max_h + 1, calendar_min_hour + 4))
+                calendar_first_hour = calendar_min_hour
+
+            occupied_events = []
+            if selected_curso_periodo:
+                p_start = selected_curso_periodo.periodo.fecha_inicio
+                p_end = selected_curso_periodo.periodo.fecha_fin
+                other_schedules = list(
+                    HorarioAulaCurso.objects.select_related(
+                        "aula_curso__aula",
+                        "aula_curso__curso",
+                        "horario_dia__dia",
+                        "horario_dia__horario",
+                    )
+                    .filter(
+                        aula_curso__curso__activo=True,
+                    )
+                    .exclude(aula_curso__curso=selected_curso)
+                    .filter(Q(fecha__isnull=True) | Q(fecha__gte=p_start, fecha__lte=p_end))
+                )
+                other_periods_map = _active_periods_by_curso_ids(
+                    {item.aula_curso.curso_id for item in other_schedules if item.fecha is None}
+                )
+                other_exclusions = defaultdict(set)
+                recurring_other_ids = [item.pk for item in other_schedules if item.fecha is None]
+                if recurring_other_ids:
+                    for hac_id, exc_date in HorarioAulaCursoExclusion.objects.filter(
+                        horario_aula_curso_id__in=recurring_other_ids,
+                        fecha__gte=p_start,
+                        fecha__lte=p_end,
+                    ).values_list("horario_aula_curso_id", "fecha"):
+                        other_exclusions[hac_id].add(exc_date)
+
+                weekday_to_dia = self.weekday_to_dia()
+                cur_range = [(p_start, p_end)]
+                for other in other_schedules:
+                    if other.fecha is None:
+                        cand_ranges = _schedule_candidate_active_ranges(other, other_periods_map)
+                        if not _periods_overlap(cur_range, cand_ranges):
+                            continue
+                        occ_dates = []
+                        d = p_start
+                        dia_name = other.horario_dia.dia.dia
+                        while d <= p_end:
+                            if weekday_to_dia[d.weekday()] == dia_name and d not in other_exclusions.get(other.pk, ()):
+                                if cand_ranges is None or any(s <= d <= e for s, e in cand_ranges):
+                                    occ_dates.append(d)
+                            d += timedelta(days=1)
+                    else:
+                        occ_dates = [other.fecha]
+
+                    other_h = other.horario_dia.horario
+                    for occ_date in occ_dates:
+                        occupied_events.append(
+                            {
+                                "id": f"occ-{other.pk}-{occ_date.isoformat()}",
+                                "isOccupiedRef": True,
+                                "title": f"Ocupado · {other.aula_curso.aula} · {other.aula_curso.curso}",
+                                "start": f"{occ_date.isoformat()}T{other_h.hora_inicio:%H:%M:%S}",
+                                "end": f"{occ_date.isoformat()}T{other_h.hora_fin:%H:%M:%S}",
+                                "allDay": False,
+                                "className": "occupied-ref-event",
+                                "color": "#e2e8f0",
+                                "backgroundColor": "#f1f5f9",
+                                "borderColor": "#cbd5e1",
+                                "textColor": "#475569",
+                                "aula": str(other.aula_curso.aula),
+                                "grupo": str(other.aula_curso.curso),
+                                "hora": f"{other_h.hora_inicio:%H:%M} - {other_h.hora_fin:%H:%M}",
+                            }
+                        )
+
         return {
             "title": "Planificacion academica",
             "periodo_create_url": reverse_lazy("academico:periodo_nuevo"),
@@ -2294,6 +2388,10 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
             "docentes": docentes,
             "rows": rows,
             "calendar_events_json": json.dumps(calendar_events),
+            "occupied_events_json": json.dumps(occupied_events if selected_curso else []),
+            "calendar_min_hour": calendar_min_hour if selected_curso else 7,
+            "calendar_max_hour": calendar_max_hour if selected_curso else 20,
+            "calendar_first_hour": calendar_first_hour if selected_curso else 14,
             "calendar_default_date": calendar_default_date,
             "selected_curso": selected_curso,
             "selected_curso_periodo": selected_curso_periodo,

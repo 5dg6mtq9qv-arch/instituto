@@ -40,17 +40,36 @@
   </header>
 
   <section class="panel academic-planning-panel">
-    <form class="calendar-filters calendar-filters-compact" method="get">
-      <select class="form-select" name="curso" data-group-select>
-        <option value="">Selecciona un grupo</option>
-        {% for curso in cursos %}
-          <option value="{{ curso.pk }}"{% if selected_curso_id == curso.pk|stringformat:"s" %} selected{% endif %}>
-            {{ curso.nombre }}
-          </option>
-        {% endfor %}
-      </select>
-      <button class="btn btn-primary-600" type="submit">Cargar</button>
-    </form>
+    <div class="planning-toolbar-row">
+      <form class="calendar-filters calendar-filters-compact" method="get">
+        <select class="form-select" name="curso" data-group-select>
+          <option value="">Selecciona un grupo</option>
+          {% for curso in cursos %}
+            <option value="{{ curso.pk }}"{% if selected_curso_id == curso.pk|stringformat:"s" %} selected{% endif %}>
+              {{ curso.nombre }}
+            </option>
+          {% endfor %}
+        </select>
+        <noscript><button class="btn btn-primary-600" type="submit">Cargar</button></noscript>
+      </form>
+
+      {% if selected_curso_periodo %}
+        <div class="planning-view-controls">
+          <label class="planning-toggle-pill">
+            <input type="checkbox" class="form-check-input m-0" data-toggle-occupied-ref>
+            <span>Ver ocupación de otras aulas</span>
+          </label>
+          <button type="button" class="btn btn-outline-secondary btn-sm" data-toggle-full-hours>
+            <i class="ri-time-line"></i>
+            <span>Jornada completa (07:00–20:00)</span>
+          </button>
+          <button type="button" class="btn btn-outline-secondary btn-sm d-none d-xl-inline-flex align-items-center gap-1" data-toggle-wide-calendar>
+            <i class="ri-fullscreen-line"></i>
+            <span>Ampliar vista</span>
+          </button>
+        </div>
+      {% endif %}
+    </div>
 
     {% if selected_curso %}
       <div class="planning-status">
@@ -349,6 +368,10 @@
       }
 
       const events = {{ calendar_events_json|safe }};
+      const occupiedEvents = {{ occupied_events_json|default:"[]"|safe }};
+      const smartMinHour = {{ calendar_min_hour|default:7 }};
+      const smartMaxHour = {{ calendar_max_hour|default:20 }};
+      const smartFirstHour = {{ calendar_first_hour|default:14 }};
       const defaultDate = new Date("{{ calendar_default_date }}T00:00:00");
       const hasCalendar = document.getElementById("calendar");
       const canDeleteSchedule = {{ can_delete_schedule|yesno:"true,false" }};
@@ -802,57 +825,120 @@
       if (hasCalendar) {
         $(function () {
           const $calendar = $("#calendar");
-          if ($calendar.data("fullCalendar")) {
-            $calendar.fullCalendar("destroy");
+          const occupiedToggle = document.querySelector("[data-toggle-occupied-ref]");
+          const fullHoursButton = document.querySelector("[data-toggle-full-hours]");
+          const wideCalendarButton = document.querySelector("[data-toggle-wide-calendar]");
+          let showOccupied = localStorage.getItem("institutoPlanningShowOccupied") === "true";
+          let showFullHours = false;
+
+          if (occupiedToggle) {
+            occupiedToggle.checked = showOccupied;
           }
-          $calendar.fullCalendar({
-            header: {
-              left: "title",
-              center: "agendaDay,agendaWeek,month",
-              right: "prev,next today"
-            },
-            defaultView: "agendaWeek",
-            year: defaultDate.getFullYear(),
-            month: defaultDate.getMonth(),
-            date: defaultDate.getDate(),
-            firstDay: 1,
-            editable: false,
-            selectable: canAddSchedule,
-            selectHelper: canAddSchedule,
-            allDaySlot: false,
-            minTime: 7,
-            maxTime: 18,
-            slotMinutes: 30,
-            firstHour: 7,
-            slotEventOverlap: false,
-            timeFormat: "H:mm",
-            axisFormat: "H:mm",
-            buttonText: {
-              today: "hoy",
-              month: "mes",
-              week: "semana",
-              day: "dia"
-            },
-            monthNames: ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"],
-            monthNamesShort: ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"],
-            dayNames: ["Domingo", "Lunes", "Martes", "Miercoles", "Jueves", "Viernes", "Sabado"],
-            dayNamesShort: ["Dom", "Lun", "Mar", "Mie", "Jue", "Vie", "Sab"],
-            events: events,
-            eventRender: function (event, element) {
-              element.attr("title", [event.aula, event.hora, event.scope, event.materia || "Sin materia", event.docente, event.lockedReason].filter(Boolean).join(" - "));
-              paintEvent(element, event);
-            },
-            eventAfterRender: function (event, element) {
-              paintEvent(element, event);
-            },
-            eventClick: function (event) {
-              openMateriaPanel(event);
-            },
-            select: function (startDate, endDate, allDay) {
-              openSchedulePanel(startDate, endDate, allDay);
-              $calendar.fullCalendar("unselect");
+
+          function renderPlanningCalendar() {
+            const activeView = $calendar.data("fullCalendar") ? $calendar.fullCalendar("getView").name : "agendaWeek";
+            const activeDate = $calendar.data("fullCalendar") ? $calendar.fullCalendar("getDate") : defaultDate;
+            if ($calendar.data("fullCalendar")) {
+              $calendar.fullCalendar("destroy");
             }
-          });
+            const combinedEvents = showOccupied ? events.concat(occupiedEvents) : events;
+            const minH = showFullHours ? 7 : smartMinHour;
+            const maxH = showFullHours ? 21 : smartMaxHour;
+            const firstH = showFullHours ? 7 : smartFirstHour;
+
+            $calendar.fullCalendar({
+              header: {
+                left: "title",
+                center: "agendaDay,agendaWeek,month",
+                right: "prev,next today"
+              },
+              defaultView: activeView || "agendaWeek",
+              year: activeDate.getFullYear(),
+              month: activeDate.getMonth(),
+              date: activeDate.getDate(),
+              firstDay: 1,
+              editable: false,
+              selectable: canAddSchedule,
+              selectHelper: canAddSchedule,
+              allDaySlot: false,
+              minTime: minH,
+              maxTime: maxH,
+              slotMinutes: 30,
+              firstHour: firstH,
+              slotEventOverlap: false,
+              timeFormat: "H:mm",
+              axisFormat: "H:mm",
+              buttonText: {
+                today: "hoy",
+                month: "mes",
+                week: "semana",
+                day: "dia"
+              },
+              monthNames: ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"],
+              monthNamesShort: ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"],
+              dayNames: ["Domingo", "Lunes", "Martes", "Miercoles", "Jueves", "Viernes", "Sabado"],
+              dayNamesShort: ["Dom", "Lun", "Mar", "Mie", "Jue", "Vie", "Sab"],
+              events: combinedEvents,
+              eventRender: function (event, element) {
+                if (event.isOccupiedRef) {
+                  element.attr("title", `Ocupado en otro grupo: ${event.aula} · ${event.grupo} (${event.hora})`);
+                } else {
+                  element.attr("title", [event.aula, event.hora, event.scope, event.materia || "Sin materia", event.docente, event.lockedReason].filter(Boolean).join(" - "));
+                }
+                paintEvent(element, event);
+              },
+              eventAfterRender: function (event, element) {
+                paintEvent(element, event);
+              },
+              eventClick: function (event) {
+                if (event.isOccupiedRef) {
+                  showCalendarNotice(`Horario de referencia: el aula ${event.aula} está ocupada por ${event.grupo} (${event.hora}).`);
+                  return;
+                }
+                openMateriaPanel(event);
+              },
+              select: function (startDate, endDate, allDay) {
+                openSchedulePanel(startDate, endDate, allDay);
+                $calendar.fullCalendar("unselect");
+              }
+            });
+          }
+
+          renderPlanningCalendar();
+
+          if (occupiedToggle) {
+            occupiedToggle.addEventListener("change", function () {
+              showOccupied = occupiedToggle.checked;
+              localStorage.setItem("institutoPlanningShowOccupied", showOccupied ? "true" : "false");
+              renderPlanningCalendar();
+            });
+          }
+
+          if (fullHoursButton) {
+            fullHoursButton.addEventListener("click", function () {
+              showFullHours = !showFullHours;
+              fullHoursButton.classList.toggle("active", showFullHours);
+              const label = fullHoursButton.querySelector("span");
+              if (label) {
+                label.textContent = showFullHours ? "Ajustar a horarios" : "Jornada completa (07:00–20:00)";
+              }
+              renderPlanningCalendar();
+            });
+          }
+
+          if (wideCalendarButton) {
+            wideCalendarButton.addEventListener("click", function () {
+              const sidebarToggle = document.querySelector(".sidebar-toggle");
+              if (sidebarToggle) {
+                sidebarToggle.click();
+              }
+              const isCollapsed = document.querySelector(".sidebar")?.classList.contains("active");
+              const label = wideCalendarButton.querySelector("span");
+              if (label) {
+                label.textContent = isCollapsed ? "Mostrar menú" : "Ampliar vista";
+              }
+            });
+          }
         });
       }
 
@@ -864,6 +950,41 @@
   <style>
     .academic-planning-panel {
       overflow: hidden;
+    }
+
+    .planning-toolbar-row {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      justify-content: space-between;
+    }
+
+    .planning-view-controls {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .planning-toggle-pill {
+      align-items: center;
+      background: #f8fafc;
+      border: 1px solid #d0d5dd;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      font-size: 13px;
+      font-weight: 600;
+      gap: 8px;
+      min-height: 36px;
+      padding: 6px 12px;
+      user-select: none;
+    }
+
+    .occupied-ref-event {
+      border-style: dashed !important;
+      opacity: 0.85;
     }
 
     .planning-status {
