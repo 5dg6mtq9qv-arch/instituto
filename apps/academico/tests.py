@@ -6379,6 +6379,51 @@ class DocenteHorariosPanelTests(TestCase):
             ).exists()
         )
 
+    def test_delete_empty_recurring_occurrence_following_cleans_schedule_and_orphan_aula_curso(self):
+        permission = Permission.objects.get(
+            content_type__app_label="academico",
+            codename="delete_scheduled_clase",
+        )
+        view_perm = Permission.objects.get(
+            content_type__app_label="academico",
+            codename="view_clase",
+        )
+        self.user.user_permissions.add(permission, view_perm)
+        today = timezone.localdate()
+        periodo = Periodo.objects.create(
+            nombre="Periodo Limpieza",
+            fecha_inicio=today + timedelta(days=1),
+            fecha_fin=today + timedelta(days=21),
+            estado="activo",
+        )
+        curso = Curso.objects.create(nombre="Grupo Limpieza", activo=True)
+        CursoPeriodo.objects.create(curso=curso, periodo=periodo)
+        aula = Aula.objects.create(nombre="Aula Temporal")
+        aula_curso = AulaCurso.objects.create(aula=aula, curso=curso)
+        dia = self.horario_aula_curso.horario_dia.dia
+        horario = Horario.objects.create(hora_inicio=time(14, 0), hora_fin=time(15, 0))
+        horario_dia = HorarioDia.objects.create(dia=dia, horario=horario)
+        hac = HorarioAulaCurso.objects.create(aula_curso=aula_curso, horario_dia=horario_dia, fecha=None)
+        first_date = self.date_for_weekday(periodo, 0)
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("academico:planificacion_academica"),
+            {
+                "planning_action": "delete_schedule_occurrence",
+                "curso": curso.pk,
+                "horario_aula_curso": hac.pk,
+                "fecha": first_date.isoformat(),
+                "confirm_delete_occurrence": "1",
+                "delete_following_occurrence": "1",
+            },
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(HorarioAulaCurso.objects.filter(pk=hac.pk).exists())
+        self.assertFalse(AulaCurso.objects.filter(pk=aula_curso.pk).exists())
+
     def test_coordinacion_topic_editor_allows_deleting_and_recreating_same_topic_name(self):
         coordinator = self.create_coordinator()
         coordinator.user_permissions.add(

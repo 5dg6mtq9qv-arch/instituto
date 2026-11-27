@@ -1281,6 +1281,27 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
             or ClaseHoraDocente.objects.filter(clase=clase).exists()
         )
 
+    def _cleanup_empty_schedule_and_aula_curso(self, horario, curso_periodo=None):
+        aula_curso = horario.aula_curso
+        if horario.pk:
+            has_classes = Clase.objects.filter(horario_aula_curso=horario).exists()
+            if not has_classes:
+                if horario.fecha is not None:
+                    horario.delete()
+                elif curso_periodo is not None:
+                    period_dates = self.period_dates_for_day(
+                        curso_periodo.periodo,
+                        horario.horario_dia.dia.dia,
+                    )
+                    if period_dates:
+                        excluded = set(
+                            horario.exclusiones.filter(fecha__in=period_dates).values_list("fecha", flat=True)
+                        )
+                        if all(d in excluded for d in period_dates):
+                            horario.delete()
+        if aula_curso and aula_curso.pk and not HorarioAulaCurso.objects.filter(aula_curso=aula_curso).exists():
+            aula_curso.delete()
+
     def handle_delete_class(self, request):
         curso = self.get_request_curso(request)
         if not curso:
@@ -1358,12 +1379,18 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
                 deleted_count = 1
 
             if horario_aula_curso.fecha:
-                horario_aula_curso.delete()
+                self._cleanup_empty_schedule_and_aula_curso(horario_aula_curso)
             elif not delete_following:
                 HorarioAulaCursoExclusion.objects.get_or_create(
                     horario_aula_curso=horario_aula_curso,
                     fecha=fecha_clase,
                 )
+                self._cleanup_empty_schedule_and_aula_curso(
+                    horario_aula_curso,
+                    self.get_schedule_period(curso, fecha_clase),
+                )
+            else:
+                self._cleanup_empty_schedule_and_aula_curso(horario_aula_curso, curso_periodo)
         if delete_following:
             messages.success(
                 request,
@@ -1398,9 +1425,12 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
             messages.error(request, "No se puede eliminar una fecha anterior a hoy.")
             return self.redirect_to_planning(curso)
 
+        delete_following = request.POST.get("delete_following_occurrence") == "1"
+        deleted_following_count = 0
+        protected_count = 0
         with transaction.atomic():
             horario = get_object_or_404(
-                HorarioAulaCurso.objects.select_for_update().select_related("horario_dia__dia"),
+                HorarioAulaCurso.objects.select_for_update().select_related("horario_dia__dia", "aula_curso"),
                 pk=request.POST.get("horario_aula_curso"),
                 aula_curso__curso=curso,
             )
@@ -1414,28 +1444,79 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
                 messages.error(request, "La fecha seleccionada no corresponde al horario del grupo.")
                 return self.redirect_to_planning(curso)
 
-            clase = Clase.objects.select_for_update().filter(
-                horario_aula_curso=horario,
-                fecha=fecha_clase,
-            ).first()
-            if clase:
-                if self.class_has_been_given(clase):
-                    messages.error(request, "No se puede eliminar una clase que ya fue dictada.")
-                    return self.redirect_to_planning(curso)
-                self.delete_clase_assignment(clase)
+            if delete_following and horario.fecha is None:
+                future_classes = list(
+                    Clase.objects.select_for_update()
+                    .filter(
+                        horario_aula_curso=horario,
+                        fecha__gte=fecha_clase,
+                        fecha__lte=curso_periodo.periodo.fecha_fin,
+                    )
+                    .order_by("fecha")
+                )
+                protected_dates = set()
+                for future_class in future_classes:
+                    if self.class_has_been_given(future_class):
+                        protected_dates.add(future_class.fecha)
+                        protected_count += 1
+                        continue
+                    self.delete_clase_assignment(future_class)
+                    deleted_following_count += 1
 
-            if horario.fecha:
-                horario.delete()
+                recurrence_dates = [
+                    item
+                    for item in self.period_dates_for_day(
+                        curso_periodo.periodo,
+                        horario.horario_dia.dia.dia,
+                    )
+                    if item >= fecha_clase and item not in protected_dates
+                ]
+                HorarioAulaCursoExclusion.objects.bulk_create(
+                    [
+                        HorarioAulaCursoExclusion(
+                            horario_aula_curso=horario,
+                            fecha=item,
+                        )
+                        for item in recurrence_dates
+                    ],
+                    ignore_conflicts=True,
+                )
+                self._cleanup_empty_schedule_and_aula_curso(horario, curso_periodo)
             else:
-                HorarioAulaCursoExclusion.objects.get_or_create(
+                clase = Clase.objects.select_for_update().filter(
                     horario_aula_curso=horario,
                     fecha=fecha_clase,
-                )
+                ).first()
+                if clase:
+                    if self.class_has_been_given(clase):
+                        messages.error(request, "No se puede eliminar una clase que ya fue dictada.")
+                        return self.redirect_to_planning(curso)
+                    self.delete_clase_assignment(clase)
 
-        messages.success(
-            request,
-            "La fecha vacia del horario y cualquier planificacion residual fueron eliminadas correctamente.",
-        )
+                if horario.fecha:
+                    self._cleanup_empty_schedule_and_aula_curso(horario, curso_periodo)
+                else:
+                    HorarioAulaCursoExclusion.objects.get_or_create(
+                        horario_aula_curso=horario,
+                        fecha=fecha_clase,
+                    )
+                    self._cleanup_empty_schedule_and_aula_curso(horario, curso_periodo)
+
+        if delete_following:
+            messages.success(
+                request,
+                "Se eliminó esta fecha y todas las ocurrencias siguientes del horario.",
+            )
+            if protected_count:
+                messages.warning(
+                    request,
+                    f"Se conservaron {protected_count} clase(s) ya dictadas.",
+                )
+        else:
+            messages.success(
+                request,
+                "La fecha vacia del horario y cualquier planificacion residual fueron eliminadas correctamente.",
+            )
         return self.redirect_to_planning(curso)
 
     def handle_delete_schedule(self, request):
@@ -1445,12 +1526,13 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
             return self.redirect_to_planning()
         with transaction.atomic():
             try:
-                horario = HorarioAulaCurso.objects.select_for_update().get(
+                horario = HorarioAulaCurso.objects.select_for_update().select_related("aula_curso").get(
                     pk=request.POST.get("schedule_horario_aula_curso"), aula_curso__curso=curso
                 )
             except (HorarioAulaCurso.DoesNotExist, TypeError, ValueError):
                 messages.error(request, "Selecciona un horario valido para eliminar.")
                 return self.redirect_to_planning(curso)
+            aula_curso = horario.aula_curso
             clases = list(Clase.objects.select_for_update().filter(horario_aula_curso=horario))
             if clases:
                 if request.POST.get("confirm_delete_classes") != str(len(clases)):
@@ -1462,6 +1544,8 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
                 for clase in clases:
                     self.delete_clase_assignment(clase)
             horario.delete()
+            if aula_curso and not HorarioAulaCurso.objects.filter(aula_curso=aula_curso).exists():
+                aula_curso.delete()
         messages.success(
             request,
             "Horario, clases y planificaciones eliminados correctamente. Ya puedes crear un horario nuevo.",
@@ -1674,6 +1758,7 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
 
     def update_schedule_block(self, request, curso, horario_aula_curso, schedule_form, fecha_horario=None):
         with transaction.atomic():
+            old_aula_curso = horario_aula_curso.aula_curso
             aula_curso, horario_dia = self.get_schedule_parts(curso, schedule_form)
             clear_exclusions = (
                 horario_aula_curso.horario_dia.dia_id != horario_dia.dia_id
@@ -1685,6 +1770,12 @@ class PlanificacionAcademicaView(LoginRequiredMixin, PermissionRequiredMixin, Vi
             horario_aula_curso.save(update_fields=["aula_curso", "horario_dia", "fecha"])
             if clear_exclusions:
                 horario_aula_curso.exclusiones.all().delete()
+            if (
+                old_aula_curso
+                and old_aula_curso.pk != aula_curso.pk
+                and not HorarioAulaCurso.objects.filter(aula_curso=old_aula_curso).exists()
+            ):
+                old_aula_curso.delete()
         messages.success(request, "Horario actualizado correctamente.")
         return self.redirect_to_planning(curso)
 

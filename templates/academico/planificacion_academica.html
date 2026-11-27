@@ -126,6 +126,7 @@
             <input type="hidden" name="horario_aula_curso" data-delete-empty-occurrence-schedule>
             <input type="hidden" name="fecha" data-delete-empty-occurrence-date>
             <input type="hidden" name="confirm_delete_occurrence" value="1">
+            <input type="hidden" name="delete_following_occurrence" value="0" data-delete-empty-occurrence-following>
             <button
               class="btn btn-outline-danger btn-sm"
               type="submit"
@@ -657,7 +658,7 @@
           deleteForm.querySelector("[data-delete-schedule-confirm]").value = "";
           let scope = event.singleDate ? "Se eliminará este horario puntual." : "Se eliminará este horario recurrente de todas las fechas en las que aparece, incluso fuera del período visible.";
           if (event.scheduleClassCount) {
-            scope += ` También se borrarán definitivamente sus ${event.scheduleClassCount} clase(s), sus planificaciones, revisiones, asistencias, horas docentes y movimientos de alumnos relacionados. Las clases dejarán de aparecer al docente.`;
+            scope += ` ¡CUIDADO! También se borrarán definitivamente sus ${event.scheduleClassCount} clase(s) —incluidas clases pasadas, asistencias cerradas y horas docentes—. Si solo quieres cambiar el horario hacia adelante sin perder historial, usa "Eliminar esta clase → también las siguientes".`;
           }
           deleteForm.dataset.classCount = event.scheduleClassCount || 0;
           deleteForm.querySelector("[data-delete-schedule-scope]").textContent = scope;
@@ -698,22 +699,36 @@
       if (deleteEmptyOccurrenceForm) {
         deleteEmptyOccurrenceForm.addEventListener("submit", async function (event) {
           event.preventDefault();
-          const confirmationText = "Se eliminará únicamente esta fecha vacía del horario. Las demás semanas se conservarán. Si quedó algún registro residual de planificación en esta fecha, también se borrará. ¿Deseas continuar?";
-          const confirmed = window.Swal
-            ? (await Swal.fire({
-                title: "¿Eliminar esta fecha vacía?",
-                text: confirmationText,
-                icon: "warning",
-                showCancelButton: true,
-                confirmButtonText: "Sí, eliminar",
-                cancelButtonText: "Cancelar",
-                confirmButtonColor: "#dc3545",
-                cancelButtonColor: "#64748b",
-                focusCancel: true,
-                reverseButtons: true
-              })).isConfirmed
-            : window.confirm(confirmationText);
-          if (!confirmed) return;
+          const followingInput = deleteEmptyOccurrenceForm.querySelector("[data-delete-empty-occurrence-following]");
+          const isRecurring = Boolean(activePlanningEvent && !activePlanningEvent.singleDate);
+          if (followingInput) followingInput.value = "0";
+
+          if (window.Swal) {
+            const result = await Swal.fire({
+              title: "¿Eliminar horario vacío?",
+              text: isRecurring
+                ? "Puedes eliminar solo esta fecha o también todas las semanas siguientes de este horario."
+                : "Se eliminará esta fecha vacía del horario.",
+              icon: "warning",
+              showCancelButton: true,
+              showDenyButton: isRecurring,
+              confirmButtonText: isRecurring ? "Solo esta fecha" : "Sí, eliminar",
+              denyButtonText: "Esta y todas las siguientes",
+              cancelButtonText: "Cancelar",
+              confirmButtonColor: "#dc3545",
+              denyButtonColor: "#991b1b",
+              cancelButtonColor: "#64748b",
+              focusCancel: true,
+              reverseButtons: true
+            });
+            if (!result.isConfirmed && !result.isDenied) return;
+            if (followingInput && result.isDenied) {
+              followingInput.value = "1";
+            }
+          } else {
+            const confirmationText = "Se eliminará esta fecha vacía del horario. ¿Deseas continuar?";
+            if (!window.confirm(confirmationText)) return;
+          }
           deleteEmptyOccurrenceForm.querySelector('button[type="submit"]').disabled = true;
           HTMLFormElement.prototype.submit.call(deleteEmptyOccurrenceForm);
         });
